@@ -1,5 +1,10 @@
-from .models import Candidate, Resume
+from collections.abc import Mapping
+import json
+
+from django.http import QueryDict
 from rest_framework import serializers
+
+from .models import Candidate, Resume
 from accounts.models import User
 from jobs.models import Job
 
@@ -164,25 +169,72 @@ class JobAIPromptSerializer(serializers.ModelSerializer):
         return responsibilities_list or "Not Specified"
 
 
-class GenerateCoverLetterRequestSerializer(serializers.Serializer):
+class ResumeJobRequestSerializer(serializers.Serializer):
+    """Validate job_id alongside either a saved resume_id or an uploaded resume file."""
+
     job_id = serializers.IntegerField(min_value=1)
-    resume_id = serializers.IntegerField(min_value=1)
+    resume_id = serializers.IntegerField(min_value=1, required=False, allow_null=True)
+    resume_file = serializers.FileField(
+        required=False, allow_null=True, allow_empty_file=False
+    )
+    file = serializers.FileField(
+        required=False, allow_null=True, allow_empty_file=False
+    )
+
+    @staticmethod
+    def _normalize_multipart_data(data):
+        """Convert QueryDict/mapping inputs to a mutable dict for FormData compatibility."""
+        if isinstance(data, QueryDict):
+            normalized = data.dict()
+        elif isinstance(data, Mapping):
+            normalized = dict(data)
+        else:
+            return data
+
+        if normalized.get("resume_id") == "":
+            normalized["resume_id"] = None
+
+        return normalized
+
+    def to_internal_value(self, data):
+        return super().to_internal_value(self._normalize_multipart_data(data))
+
+    def validate(self, attrs):
+        resume_id = attrs.get("resume_id")
+        resume_file = attrs.get("resume_file")
+        file_obj = attrs.get("file")
+
+        if resume_file and file_obj:
+            raise serializers.ValidationError(
+                "Provide only one uploaded file using either 'resume_file' or 'file'."
+            )
+
+        uploaded_file = resume_file or file_obj
+        if bool(resume_id) == bool(uploaded_file):
+            raise serializers.ValidationError(
+                "Provide either 'resume_id' or 'resume_file'."
+            )
+
+        attrs["uploaded_file"] = uploaded_file
+        return attrs
+
+
+class GenerateCoverLetterRequestSerializer(ResumeJobRequestSerializer):
+    pass
 
 
 class AssistantHistoryMessageSerializer(serializers.Serializer):
     role = serializers.ChoiceField(choices=["user", "assistant"])
     content = serializers.CharField(max_length=4000)
 
-class CoverLetterAssistantSerializer(serializers.Serializer):
-    job_id = serializers.IntegerField(min_value=1)
-    resume_id = serializers.IntegerField(min_value=1)
 
+class CoverLetterAssistantSerializer(ResumeJobRequestSerializer):
     current_cover_letter = serializers.CharField(
         required=False,
         default="",
         allow_blank=True,
         max_length=15000,
-        trim_whitespace=False
+        trim_whitespace=False,
     )
 
     message = serializers.CharField(max_length=2000)
@@ -191,4 +243,20 @@ class CoverLetterAssistantSerializer(serializers.Serializer):
         required=False,
         default=list,
         max_length=10,
-    ) 
+    )
+
+    def to_internal_value(self, data):
+        normalized = self._normalize_multipart_data(data)
+        if isinstance(normalized, dict) and isinstance(normalized.get("history"), str):
+            raw_history = normalized["history"].strip()
+            if not raw_history:
+                normalized["history"] = []
+            else:
+                try:
+                    normalized["history"] = json.loads(raw_history)
+                except json.JSONDecodeError as exc:
+                    raise serializers.ValidationError(
+                        {"history": "Invalid JSON format for history."}
+                    ) from exc
+
+        return super().to_internal_value(normalized)

@@ -1,6 +1,7 @@
 from rest_framework.views import APIView, Response
 import cloudinary.uploader
 from rest_framework import status
+from rest_framework.exceptions import NotFound
 import logging
 from rest_framework.viewsets import GenericViewSet
 from rest_framework.mixins import CreateModelMixin, RetrieveModelMixin
@@ -24,6 +25,7 @@ from .serializers import (
     CandidateSerializer,
     ResumeSerializer,
     ResumeUploadSerializer,
+    ResumeJobRequestSerializer,
     GenerateCoverLetterRequestSerializer,
     CoverLetterAssistantSerializer,
 )
@@ -272,6 +274,49 @@ class ResumeViewSet(CreateModelMixin, RetrieveModelMixin, GenericViewSet):
         )
 
 
+RESUME_TEXT_CACHE_TTL = 86400
+AI_MATCH_CACHE_TTL = 86400
+
+
+def _get_candidate(user):
+    candidate = Candidate.objects.filter(user=user).first()
+    if candidate is None:
+        raise NotFound("Candidate profile not found.")
+    return candidate
+
+
+def _resolve_resume_source(candidate, *, resume_id=None, uploaded_file=None):
+    """Return (file_hash, extractor_fn) for a saved Resume or uploaded resume file."""
+    if resume_id is not None:
+        try:
+            resume = Resume.objects.get(id=resume_id, candidate=candidate)
+        except Resume.DoesNotExist as exc:
+            raise NotFound("Resume not found.") from exc
+
+        file_hash = resume.file_hash or f"resume-{resume.id}"
+        return file_hash, lambda: extract_text(resume.file_url)
+
+    file_bytes, _filename, extension, file_hash, _fingerprint = validate_resume(
+        uploaded_file
+    )
+    return file_hash, lambda: extract_text_from_bytes(file_bytes, extension)
+
+
+def _get_cached_resume_text(candidate_id, file_hash, extract_fn):
+    """Return extracted resume text, caching per candidate and resume content hash."""
+    cache_key = f"resume_text:{candidate_id}:{file_hash}"
+    cached_text = cache.get(cache_key)
+    if cached_text:
+        return cached_text
+
+    resume_text = extract_fn()
+    if not resume_text or not resume_text.strip():
+        raise ValueError("The resume contains no readable text.")
+
+    cache.set(cache_key, resume_text, timeout=RESUME_TEXT_CACHE_TTL)
+    return resume_text
+
+
 class AnalyzeMatchView(APIView):
     """
     Perform Ai-driven analysis matching a candidate's resume against a job's requirements.
@@ -284,68 +329,31 @@ class AnalyzeMatchView(APIView):
         """
         Processes candidate matching request. Checks cache before invoking AI service.
         """
-        job_id = request.data.get("job_id")
-        resume_id = request.data.get("resume_id")
-        resume_file = request.data.get("file")
+        serializer = ResumeJobRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
 
-        if bool(resume_id) == bool(resume_file):
-            return Response(
-                {"detail": "Provide either resume_id or file."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        if not job_id:
-            return Response(
-                {"detail": "Job ID is required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
         try:
-            job = Job.objects.get(id=job_id, is_active=True)
+            job = Job.objects.get(id=data["job_id"], is_active=True)
         except Job.DoesNotExist:
             return Response(
                 {"detail": "Job not found."}, status=status.HTTP_404_NOT_FOUND
             )
-        candidate = request.user.candidate
 
-        try:
-            if resume_id:
-                resume = Resume.objects.get(
-                    id=resume_id,
-                    candidate=candidate,
-                )
-
-                # existing saved resume
-                file_hash = resume.file_hash or f"resume-{resume.id}"
-                extract_resume_text = lambda: extract_text(resume.file_url)
-            else:
-                # newly uploaded resume
-                (
-                    file_bytes,
-                    _filename,
-                    extension,
-                    file_hash,
-                    _fingerprint,
-                ) = validate_resume(resume_file)
-
-                extract_resume_text = lambda: extract_text_from_bytes(
-                    file_bytes, extension
-                )
-
-        except Resume.DoesNotExist:
-            return Response(
-                {"detail": "Resume not found."},
-                status=status.HTTP_404_NOT_FOUND,
-            )
+        candidate = _get_candidate(request.user)
+        file_hash, extract_fn = _resolve_resume_source(
+            candidate,
+            resume_id=data.get("resume_id"),
+            uploaded_file=data.get("resume_file"),
+        )
 
         cache_key = f"ai_match:{candidate.id}:{job.id}:{file_hash}"
         cached_result = cache.get(cache_key)
-
         if cached_result:
             return Response(cached_result, status=status.HTTP_200_OK)
 
         try:
-            resume_text = extract_resume_text()
-
+            resume_text = _get_cached_resume_text(candidate.id, file_hash, extract_fn)
         except ValueError as exc:
             return Response(
                 {"detail": str(exc)},
@@ -369,7 +377,7 @@ class AnalyzeMatchView(APIView):
                 {"detail": "An internal error occurred while processing your request."},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
-        cache.set(cache_key, match_result, timeout=86400)
+        cache.set(cache_key, match_result, timeout=AI_MATCH_CACHE_TTL)
         return Response(match_result, status=status.HTTP_200_OK)
 
 
@@ -377,10 +385,10 @@ class GenerateCoverLetterView(APIView):
     """Generate a cover letter draft without saving it."""
 
     permission_classes = [IsCandidate]
+    parser_classes = [MultiPartParser, JSONParser]
 
     def post(self, request):
         request_serializer = GenerateCoverLetterRequestSerializer(data=request.data)
-
         request_serializer.is_valid(raise_exception=True)
         data = request_serializer.validated_data
 
@@ -390,28 +398,24 @@ class GenerateCoverLetterView(APIView):
             is_active=True,
             application_deadline__gte=timezone.localdate(),
         )
-
-        resume = get_object_or_404(
-            Resume,
-            id=data["resume_id"],
-            candidate__user=request.user,
+        candidate = _get_candidate(request.user)
+        resume_id = data.get("resume_id")
+        file_hash, extract_fn = _resolve_resume_source(
+            candidate,
+            resume_id=resume_id,
+            uploaded_file=data.get("uploaded_file"),
         )
 
         try:
-            resume_text = extract_text(resume.file_url)
+            resume_text = _get_cached_resume_text(candidate.id, file_hash, extract_fn)
         except ValueError as exc:
             logger.warning(
-                "Cover-letter resume extraction failed: resume_id=%s",
-                resume.id,
+                "Cover-letter resume extraction failed: resume_id=%s file_hash=%s",
+                resume_id,
+                file_hash,
             )
             return Response(
                 {"detail": str(exc)},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        if not resume_text or not resume_text.strip():
-            return Response(
-                {"detail": "The resume contains no readable text."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -424,9 +428,10 @@ class GenerateCoverLetterView(APIView):
             )
         except AIResponseBlockedError:
             logger.warning(
-                "Cover letter generation failed: job_id=%s resume_id=%s",
+                "Cover letter generation failed: job_id=%s resume_id=%s file_hash=%s",
                 job.id,
-                resume.id,
+                resume_id,
+                file_hash,
             )
 
             return Response(
@@ -435,9 +440,10 @@ class GenerateCoverLetterView(APIView):
             )
         except AIServiceError:
             logger.warning(
-                "Cover letter generation blocked: job_id=%s resume_id=%s",
+                "Cover letter generation blocked: job_id=%s resume_id=%s file_hash=%s",
                 job.id,
-                resume.id,
+                resume_id,
+                file_hash,
             )
             return Response(
                 {"detail": "Ai generation failed. Please try again later."},
@@ -459,6 +465,7 @@ class AiCoverLetterAssistant(APIView):
     """Respond to a message or propose an updated cover letter without saving."""
 
     permission_classes = [IsCandidate]
+    parser_classes = [MultiPartParser, JSONParser]
 
     def post(self, request):
         request_serializer = CoverLetterAssistantSerializer(data=request.data)
@@ -471,25 +478,24 @@ class AiCoverLetterAssistant(APIView):
             is_active=True,
             application_deadline__gte=timezone.localdate(),
         )
-
-        resume = get_object_or_404(
-            Resume,
-            id=data["resume_id"],
-            candidate__user=request.user,
+        candidate = _get_candidate(request.user)
+        resume_id = data.get("resume_id")
+        file_hash, extract_fn = _resolve_resume_source(
+            candidate,
+            resume_id=resume_id,
+            uploaded_file=data.get("uploaded_file"),
         )
 
         try:
-            resume_text = extract_text(resume.file_url)
+            resume_text = _get_cached_resume_text(candidate.id, file_hash, extract_fn)
         except ValueError as exc:
-            logger.warning("assistant resume extraction failed: resume_id%s", resume.id)
+            logger.warning(
+                "assistant resume extraction failed: resume_id=%s file_hash=%s",
+                resume_id,
+                file_hash,
+            )
             return Response(
                 {"detail": str(exc)},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        if not resume_text or not resume_text.strip():
-            return Response(
-                {"detail": "The resume contains no readable text."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -505,9 +511,10 @@ class AiCoverLetterAssistant(APIView):
             )
         except AIResponseBlockedError:
             logger.warning(
-                "cover letter assistant response blocked, job_id=%s resume_id=%s",
+                "cover letter assistant response blocked, job_id=%s resume_id=%s file_hash=%s",
                 job.id,
-                resume.id,
+                resume_id,
+                file_hash,
             )
             return Response(
                 {"detail": "The AI service could not process this content."},
@@ -515,13 +522,14 @@ class AiCoverLetterAssistant(APIView):
             )
         except AIServiceError:
             logger.warning(
-                "cover letter assistant service failed. job_id=%s, resume_id=%s",
+                "cover letter assistant service failed. job_id=%s, resume_id=%s file_hash=%s",
                 job.id,
-                resume.id,
+                resume_id,
+                file_hash,
             )
             return Response(
                 {
-                    "detail": "The Writing assistant is available. Please try again later."
+                    "detail": "The writing assistant is unavailable. Please try again later."
                 },
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
